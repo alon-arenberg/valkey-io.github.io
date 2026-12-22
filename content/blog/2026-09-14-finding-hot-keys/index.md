@@ -12,36 +12,29 @@ featured = false
 featured_image = "/assets/media/featured/random-03.webp"
 +++
 
-A hot key is one of the few workload problems that capacity cannot fix.
-A key lives in one slot and a slot lives on one shard, so no number of new shards can split a single key.
-Scaling up buys headroom rather than a fix, and in standalone mode there is nowhere to spread the load at all.
+A hot key is one of the few workload problems that capacity cannot fix: a key lives in one slot and a slot lives on one shard, so no number of new shards can split a single key, and in standalone mode there is nowhere to spread the load at all.
+It is also hard to see, because one server pinned at 98% CPU while its neighbours coast at 30% averages away to nothing on the dashboard everyone watches.
 
-It is also hard to see.
-One server sits pinned at 98% CPU while its neighbours coast at 30%, and a dashboard that averages across the fleet shows nothing unusual.
-Establishing that a hot key exists is the easy half; naming it is the part that costs hours.
+Valkey 9.2 answers the question directly.
+[`HOTKEYS GET`](https://valkey.io/commands/hotkeys-get/) returns the hottest keys a node saw in its last completed window with an estimated rate for each, and enabled at the default sampling percentage it costs under 1% of throughput — cheap enough to leave running before an incident rather than enable during one.
 
-Valkey 9.2 adds server-side hot key detection: a `HOTKEYS GET` command that returns the hottest keys a node saw in its last completed window, with an estimated rate for each.
-This post covers why the existing tools do not answer that question, how the detector works, and what it costs to leave on.
+This post covers why the existing tools do not answer that question, how the detector works, and what it costs.
 
 ## Why hot keys are hard to find
 
 Valkey already reports a great deal about a workload, but nothing that names the key taking the traffic.
 
-`valkey-cli --hotkeys` comes closest, and it has two problems.
-It reads the least-frequently-used (LFU) counters through [`OBJECT FREQ`](https://valkey.io/commands/object-freq/), so it stops with an error unless `maxmemory-policy` is one of the `*lfu` policies — not on the default `noeviction`, and not on an LRU policy, which many caches run.
-Where it does run, it walks the entire keyspace, and on a large instance an incident outlives the walk.
-Those counters also measure long-run popularity with decay, which is the right input for eviction decisions and a different question from what is taking traffic *right now*.
+`valkey-cli --hotkeys` reads the least-frequently-used (LFU) counters through [`OBJECT FREQ`](https://valkey.io/commands/object-freq/), so it stops with an error unless `maxmemory-policy` is one of the `*lfu` policies — not the default `noeviction`, and not an LRU policy, which many caches run.
+Where it does run it walks the entire keyspace, and those counters measure long-run popularity with decay rather than what is taking traffic *right now*.
 
-[`CLUSTER SLOT-STATS`](https://valkey.io/commands/cluster-slot-stats/) shortens the walk rather than replacing it: it points at the hot slot, so only that slot needs scanning.
-It is also the right tool in its own right for judging whether data is unevenly distributed and whether resharding will help.
-But a single slot can hold a great many keys, so `OBJECT FREQ` still has to run across all of them.
+[`CLUSTER SLOT-STATS`](https://valkey.io/commands/cluster-slot-stats/) shortens that walk rather than replacing it, pointing at the hot slot so only that slot needs scanning, and it is the right tool in its own right for judging whether data is unevenly distributed and whether resharding will help.
+A single slot still holds a great many keys, so `OBJECT FREQ` has to run across all of them.
 
-[`MONITOR`](https://valkey.io/commands/monitor/) reports accesses in real time, and the documentation measures a single `MONITOR` client cutting throughput by more than 50% [^1].
-Collecting a statistically meaningful sample means running it on the node that is already saturated.
+[`MONITOR`](https://valkey.io/commands/monitor/) reports accesses in real time, but the documentation measures a single `MONITOR` client cutting throughput by more than 50% [^1], so collecting a meaningful sample means loading the node that is already saturated.
 
-Client-side sampling works when every client is already instrumented. Instrumenting them during an incident is not a plan.
+Client-side sampling works when every client is already instrumented; instrumenting them during an incident is not a plan.
 
-Everything that inspects stored data shares one blind spot: a key that does not exist leaves nothing to scan, so a client hammering a missing key — a bad cache key template, for instance — is invisible to a keyspace walk.
+Everything that inspects stored data also shares one blind spot: a key that does not exist leaves nothing to scan, so a client hammering a missing key — a bad cache key template, for instance — is invisible to a keyspace walk.
 
 ## Balancing memory efficiency with accuracy
 
@@ -51,8 +44,7 @@ A node serving 200,000 requests per second across millions of keys needs an answ
 Exact counting fails first. A counter per key adds several bytes to every key stored, and across billions of keys that overhead dwarfs the question it answers.
 
 The first proposal came from [li-benson](https://github.com/li-benson) in [#2965](https://github.com/valkey-io/valkey/pull/2965), using a Count-Min Sketch (CMS).
-A CMS estimates how often a given key was seen but cannot rank on its own: ranking needs a companion structure and an admission rule, and in #2965 that rule was an absolute, operator-configured requests-per-second threshold — a value with no correct setting across shards of different size.
-A CMS also costs several hashes on the hot path.
+A CMS estimates how often a given key was seen but cannot rank on its own, so it needs a companion structure and an admission rule — in #2965 an absolute, operator-configured requests-per-second threshold, which has no correct setting across shards of different size — and it costs several hashes on the hot path.
 
 Space-Saving, which is what shipped [^2], folds the ranking into one bounded structure.
 It holds `K` slots, each carrying a key name, its database, a count, and an error bound. On each sampled access:
@@ -167,36 +159,23 @@ How large that quantity is depends on key name length. With short names it is af
 
 ## Known limitations
 
-**Measurement scope.** The figures above describe one workload on one machine type.
-Keys were drawn uniformly at random, so almost every sampled access displaces a slot and copies a key name.
-A skewed workload — one where a hot key genuinely exists — does less copying, because hot keys hold their slots and most sampled accesses are a plain increment, so the uniform case is the expensive one.
+**The benchmark is one workload on one machine type.** Keys were drawn uniformly at random, so almost every sampled access displaces a slot and copies a key name; a skewed workload, where a hot key genuinely exists, does less copying, so the uniform case is the expensive one.
 Run-to-run variation reached 2% at 16-byte key names, which is why that row is not monotonic and the −0.25% at 32 B is not a speed-up.
 
-**Only the last completed window.** `HOTKEYS GET` returns the window that closed most recently, one second by default, and keeps no history.
-Once an incident ends, its hot keys are available only if something was already polling `HOTKEYS GET` and storing the results — into Prometheus, for example.
-Leaving detection on is what makes the list available; leaving it unpolled still means reading it while the load is happening.
-Windows are rotated by the server's periodic task, so a window spans its configured length plus a small lag, and the rates are divided by the span actually measured rather than the configured one.
-If the server stalls long enough that the open window covers more than twice `hotkeys-window-seconds`, that window is dropped and `HOTKEYS GET` comes back empty until the next one completes, rather than presenting a long-run average as a single window.
+**There is no history.** `HOTKEYS GET` returns the window that closed most recently, one second by default, so once an incident ends its hot keys are gone unless something was already polling the command and storing the results.
 
-**No confidence figure in the reply.** With no real heavy hitters you still get `K` entries, because the slots always hold something, and their rates describe slot churn rather than a skew in your traffic.
-The reply carries a rate but not the error bound behind it, and the server reports neither the sample count nor the window duration, so the floor and resolution arithmetic above is what tells you whether the ordering means anything.
+**The reply carries no confidence figure.** With no real heavy hitters you still get `hotkeys-top-k` entries, because the slots always hold something, and their rates describe slot churn rather than a skew in your traffic.
+The floor and resolution above are what tell you whether the ordering means anything.
 
-**Memory.** With `hotkeys-top-k` 16 and 16-byte key names, the summaries cost a few kilobytes.
-Memory is independent of keyspace size, which is the point of the design, but it grows with `hotkeys-top-k` and with key length, because the live and frozen summaries each hold up to `K` entries and each entry owns a copy of its key name.
+**Reads and writes share one summary**, so a write-hot key and a read-hot key look identical in the reply, and memory grows with `hotkeys-top-k` and with key length because every entry owns a copy of its key name.
 
-**Reads and writes share one summary**, so a write-hot key and a read-hot key look identical in the reply.
-Aggregating across a cluster belongs in tooling above the server.
-
-**Statistics do not follow a key that changes identity.** An entry is identified by key name and database, so after [`RENAME`](https://valkey.io/commands/rename/), [`MOVE`](https://valkey.io/commands/move/) or [`SWAPDB`](https://valkey.io/commands/swapdb/) the accumulated counts stay under the previous name or database.
-The old entry stops collecting the renamed key's traffic, but it does not necessarily stop growing: a lookup counts whether or not the key exists, so clients that keep asking for the old name keep feeding it.
-It clears with the windows rather than at the moment of the change — an entry in the live window becomes visible when that window freezes and is discarded one rotation later, so `HOTKEYS GET` can report the old identity for up to about two windows.
+The [hot keys documentation](https://valkey.io/topics/hotkeys/) covers the rest: exactly which accesses count, how windows rotate and when one is dropped, and why statistics stay under the old name after `RENAME`, `MOVE` or `SWAPDB`.
 
 ## Try it
 
-None of this retires the existing tools: `MONITOR` is still right when you need every command, `CLUSTER SLOT-STATS` is still how you judge slot distribution and resharding, and the LFU counters are still the right input for eviction.
-What `HOTKEYS` adds is the step that cost the hours — getting from *"one server is unhappy"* to *"this key is responsible"*.
+None of this retires the existing tools: `MONITOR` is still right when you need every command, and `CLUSTER SLOT-STATS` is still how you judge slot distribution and resharding.
 
-`HOTKEYS GET` is an admin command, in the `@admin` and `@dangerous` ACL categories, and `CONFIG SET` requires admin rights as well, so run these as a user that has them:
+`HOTKEYS GET` is an admin command, in the `@admin` and `@dangerous` ACL categories, and `CONFIG SET` needs admin rights too, so run these as a user that has them:
 
 ```bash
 valkey-cli CONFIG SET hotkeys-top-k 16
@@ -205,18 +184,10 @@ valkey-cli CONFIG SET hotkeys-sampling-percentage 100
 valkey-cli HOTKEYS GET
 ```
 
-`HOTKEYS GET` should name the keys you skewed towards, at roughly the rate you sent them.
-Sampling every access keeps the reported rates fine-grained enough to compare against what you sent; at the 1% default they would be rounded to the nearest 100.
-If the rates you are reading sit near the node's total access rate divided by `hotkeys-top-k`, they are at the guarantee floor rather than above it — raise `hotkeys-top-k`.
+It should name the keys you skewed towards, at roughly the rate you sent them; sampling every access keeps those rates fine-grained enough to compare against what you sent, where the 1% default would round them to the nearest 100.
+Once you have the name, the fix depends on which kind of hot key it is, and the reply will not tell you: a read-hot key can be spread across replicas or cached in the client, while a write-hot key has to be split across several keys or rate-limited.
 
-Once you have the key name, the fix depends on which kind of hot key it is, and the reply will not tell you — reads and writes share one summary — so that comes from knowing your own access pattern.
-A read-hot key can be spread across replicas or cached in the client.
-A write-hot key has to be split into several keys, or rate-limited at the client.
-
-If hot keys are a recurring shape of incident, leave `hotkeys-top-k 16` on at the default sampling percentage, where the cost stays under the benchmark's noise floor, and poll the list into whatever you already use for metrics.
-
-Two of the limitations above are open work and would make good first contributions: separating read-hot from write-hot keys, and exposing the per-entry error bound so an operator can see the confidence rather than infer it.
-To pick one up — or if the answer you get is not the one you needed — [open an issue](https://github.com/valkey-io/valkey/issues) with your version and configuration.
+Then leave `hotkeys-top-k 16` on at the default sampling percentage and poll it into whatever you already use for metrics, so the next time one server runs hot the answer is waiting.
 
 ## References
 
