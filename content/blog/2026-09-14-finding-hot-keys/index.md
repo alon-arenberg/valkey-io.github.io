@@ -162,7 +162,7 @@ How large that quantity is depends on key name length. With short names it is af
 **The benchmark is one workload on one machine type.** Keys were drawn uniformly at random, so almost every sampled access displaces a slot and copies a key name; a skewed workload, where a hot key genuinely exists, does less copying, so the uniform case is the expensive one.
 Run-to-run variation reached 2% at 16-byte key names, which is why that row is not monotonic and the −0.25% at 32 B is not a speed-up.
 
-**There is no history.** `HOTKEYS GET` returns the window that closed most recently, one second by default, so once an incident ends its hot keys are gone unless something was already polling the command and storing the results.
+**There is no long-term history.** `HOTKEYS GET` retains the window that closed most recently, one second by default, until a later rotation replaces it. Poll and store the results to preserve hot keys across subsequent windows.
 
 **The reply carries no confidence figure.** With no real heavy hitters you still get `hotkeys-top-k` entries, because the slots always hold something, and their rates describe slot churn rather than a skew in your traffic.
 The floor and resolution above are what tell you whether the ordering means anything.
